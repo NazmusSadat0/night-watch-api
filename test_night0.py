@@ -35,7 +35,7 @@ DEFAULT_BASE_URL = "http://localhost:8000"
 DEFAULT_FIXTURE = Path(__file__).with_name("Night_Watch_Night_0.json")
 
 #: §6.2 — a stagger inside an out-of-order wave is at most 100 ms.
-WAVE_STAGGER_SECONDS = 0.05
+WAVE_STAGGER_SECONDS = 0.1
 
 #: §6.2 — each /decide call is answered within 8 s.
 REQUEST_TIMEOUT_SECONDS = 8.0
@@ -356,10 +356,14 @@ def replay(client: httpx.Client, ordered: list[dict[str, Any]]) -> list[dict[str
 
         with ThreadPoolExecutor(max_workers=len(block)) as pool:
             futures = []
-            for delivery in block:
+            for index, delivery in enumerate(block):
                 futures.append(pool.submit(_post, client, delivery))
-                # §6.2: stagger inside an out-of-order wave, at most 100 ms.
-                time.sleep(WAVE_STAGGER_SECONDS)
+                if index < len(block) - 1:
+                    # §6.2: stagger inside an out-of-order wave, at most 100 ms.
+                    # The next member of the wave is submitted before the current
+                    # one has been answered, so the service has to hold the early
+                    # one until the missing event arrives.
+                    time.sleep(WAVE_STAGGER_SECONDS)
             results.extend(future.result() for future in futures)
 
     return results

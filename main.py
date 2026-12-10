@@ -223,6 +223,10 @@ class Night:
         self.responses: dict[int, dict[str, Any]] = {}
         #: seq -> the payload seen for that seq, to spot a mismatched duplicate.
         self.payloads: dict[int, str] = {}
+        #: seq -> the 400 the night answered with for that seq. A 400 does not take
+        #: the seq's turn (§8.4), so it is kept here and not in the seen cache: the
+        #: requests that wait for that seq are handed the error from here.
+        self.errors: dict[int, tuple[int, str]] = {}
         #: seq -> the event waiting for its turn, when it arrived out of order.
         self.pending: dict[int, dict[str, Any]] = {}
         #: The seq the night expects next.
@@ -272,6 +276,28 @@ def ack_response() -> dict[str, Any]:
 def error_response(status: int, code: str) -> JSONResponse:
     """The error envelope: a status and ``{"error": "<CODE>"}`` (§8.4)."""
     return JSONResponse(status_code=status, content={"error": code})
+
+
+def _answer_for(night: Night, seq: int) -> Any | None:
+    """The answer the night has for `seq`, or None when it has none yet.
+
+    The answer is the response body, or the error envelope of an error answer.
+    A 400 does not take the seq's turn, so it is not kept in the seen cache and
+    is looked up separately (§8.4).
+    """
+    stored = night.responses.get(seq)
+    if stored is not None:
+        if "__error__" in stored:
+            status, error_code = stored["__error__"]
+            return error_response(status, error_code)
+        return stored
+
+    error = night.errors.get(seq)
+    if error is not None:
+        status, error_code = error
+        return error_response(status, error_code)
+
+    return None
 
 
 # --- The night driver -------------------------------------------------------------
@@ -480,11 +506,19 @@ async def _drain(night: Night) -> None:
                 response = _process(night, event, compiled)
                 if "__error__" in response:
                     status, code = response["__error__"]
-                    night.responses[event["seq"]] = {"__error__": (status, code)}
-                    night.payloads[event["seq"]] = json.dumps(event, sort_keys=True)
+                    if status == 400:
+                        # §8.4: a 400 changes no state, is not stored in the seen
+                        # cache and does not take the seq's turn. The night does not
+                        # move past the seq; the error is handed to the requests
+                        # that are waiting for it.
+                        night.errors[event["seq"]] = (status, code)
+                    else:
+                        night.responses[event["seq"]] = {"__error__": (status, code)}
+                        night.payloads[event["seq"]] = json.dumps(event, sort_keys=True)
+                        night.next_seq += 1
                 else:
                     _store(night, event, response)
-                night.next_seq += 1
+                    night.next_seq += 1
                 night.progress += 1
                 night.condition.notify_all()
 
@@ -634,8 +668,6 @@ async def decide(request: Request) -> Any:
             return error_response(409, "STALE_SEQ")
 
         # The event waits for its turn when it arrives early.
-        import time as _t, sys as _s
-        print(f'TRACE arrive seq={seq} next_seq={night.next_seq} pending={sorted(night.pending)} timeout={timeout}', file=_s.stderr, flush=True)
         night.pending[seq] = event
         night.progress += 1
         # A ruleset the event carries is compiled while it waits, so the night is
@@ -647,12 +679,9 @@ async def decide(request: Request) -> Any:
     await _drain(night)
 
     async with night.condition:
-        if seq in night.responses:
-            stored = night.responses[seq]
-            if "__error__" in stored:
-                status, error_code = stored["__error__"]
-                return error_response(status, error_code)
-            return stored
+        answer = _answer_for(night, seq)
+        if answer is not None:
+            return answer
 
     # The night has not reached this event's seq yet. Wait for the missing events,
     # up to the gap timeout (§6.2), without holding the lock: the request that
@@ -669,16 +698,12 @@ async def decide(request: Request) -> Any:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     seen_progress = night.progress
-    print(f'TRACE wait seq={seq} next_seq={night.next_seq} timeout={timeout} progress={seen_progress} pending={sorted(night.pending)}', file=__import__('sys').stderr, flush=True)
 
     async with night.condition:
         while True:
-            if seq in night.responses:
-                stored = night.responses[seq]
-                if "__error__" in stored:
-                    status, error_code = stored["__error__"]
-                    return error_response(status, error_code)
-                return stored
+            answer = _answer_for(night, seq)
+            if answer is not None:
+                return answer
 
             if night.progress != seen_progress:
                 # The night moved: another event arrived, another seq was answered,
@@ -693,7 +718,6 @@ async def decide(request: Request) -> Any:
                 deadline = loop.time() + timeout
 
             remaining = deadline - loop.time()
-            print(f'TRACE loop seq={seq} remaining={remaining:.3f} busy={night.busy} prog={night.progress}/{seen_progress}', file=__import__('sys').stderr, flush=True)
             if remaining <= 0:
                 break
 
@@ -715,12 +739,9 @@ async def decide(request: Request) -> Any:
     await _skip_missing(night, seq)
 
     async with night.condition:
-        if seq in night.responses:
-            stored = night.responses[seq]
-            if "__error__" in stored:
-                status, error_code = stored["__error__"]
-                return error_response(status, error_code)
-            return stored
+        answer = _answer_for(night, seq)
+        if answer is not None:
+            return answer
 
         # The event was dropped in the meantime; the night moved past it.
         night.pending.pop(seq, None)
