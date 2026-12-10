@@ -356,9 +356,9 @@ def replay(client: httpx.Client, ordered: list[dict[str, Any]]) -> list[dict[str
 
         with ThreadPoolExecutor(max_workers=len(block)) as pool:
             futures = []
-            for index, delivery in enumerate(block):
+            for i, delivery in enumerate(block):
                 futures.append(pool.submit(_post, client, delivery))
-                if index < len(block) - 1:
+                if i < len(block) - 1:
                     # §6.2: stagger inside an out-of-order wave, at most 100 ms.
                     # The next member of the wave is submitted before the current
                     # one has been answered, so the service has to hold the early
