@@ -752,12 +752,54 @@ def test_ack_shape(suite: Suite) -> None:
     )
 
 
+def test_out_of_order(suite: Suite) -> None:
+    """§6.2 — an event that arrives early waits for the missing one, without
+    blocking the requests that follow it."""
+    client = fresh_client()
+    client.post("/decide", json=session_start())
+
+    # seq 2 arrives before seq 1. It waits for its turn and is answered with 200.
+    early = client.post(
+        "/decide",
+        json=base_event(
+            2,
+            "LOGIN",
+            "2026-12-10T22:10:00+06:00",
+            customer=dict(CUSTOMER),
+            device_id="D-1",
+            geo="Dhaka",
+            success=True,
+        ),
+    )
+    suite.equal("an early event is answered", early.status_code, 200)
+    suite.equal("an early event is an ACK", early.json()["decision"], "ACK")
+
+    # The night answered the events in seq order.
+    night = service._nights["S-TEST"]
+    suite.equal(
+        "the events are answered in seq order",
+        [event["seq"] for event in night.state.history.events],
+        [1, 2],
+    )
+
+    # The gap timeout expires without the missing event: the night moves on, the
+    # event that is already there is answered, and a late copy of the missing seq
+    # is stale (§8.4).
+    response = client.post("/decide", json=transfer(4, 1000, "2026-12-10T22:30:00+06:00"))
+    suite.equal("the event after the gap is answered", response.status_code, 200)
+
+    late = client.post("/decide", json=transfer(3, 1000, "2026-12-10T22:20:00+06:00"))
+    suite.equal("a late missing seq is stale", late.status_code, 409)
+    suite.equal("the stale code", late.json(), {"error": "STALE_SEQ"})
+
+
 def main() -> int:
     suite = Suite()
     for test in (
         test_validation,
         test_idempotency,
         test_stale_seq,
+        test_out_of_order,
         test_money_in,
         test_insufficient_funds,
         test_hold_and_verdicts,

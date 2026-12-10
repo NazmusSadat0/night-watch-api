@@ -18,12 +18,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import dataclass
 from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from compiler import CompilationError, compile_ruleset
+from compiler import CompilationError, compile_ruleset, load_dotenv
 from facts import parse_ts
 from pipeline import (
     NightState,
@@ -32,6 +33,10 @@ from pipeline import (
     is_money_event,
     is_money_out,
 )
+
+#: The API keys of the local .env file, when there is one. The file is optional:
+#: on Render there is none, and the environment holds the keys instead.
+_DOTENV_VARS = load_dotenv()
 
 app = FastAPI(title="Night Watch", version="1.0.0")
 
@@ -193,12 +198,22 @@ def validate_event(event: dict[str, Any]) -> str | None:
 # --- Per-night state (§6: nights are fully isolated) ------------------------------
 
 
+@dataclass
+class CompiledRuleset:
+    """A ruleset that has been compiled (§1.1)."""
+
+    #: The compiled rules, in the order the evaluator sorts them into.
+    rules: list[dict[str, Any]]
+    #: The decision a rule that does not match falls back to.
+    default: dict[str, Any]
+
+
 class Night:
     """One simulated night: its ledger, its rules and its answers.
 
     The night's events are answered in seq order. An event that arrives early waits
-    for its turn; the request that delivered it waits too, but never blocks the
-    requests that follow it, so a later event can still arrive and unblock it.
+    for its turn; the request that delivered it waits too, but never holds the lock
+    while it waits, so the missing event can still arrive and unblock it (§6.2).
     """
 
     def __init__(self, session_id: str) -> None:
@@ -210,12 +225,29 @@ class Night:
         self.payloads: dict[int, str] = {}
         #: seq -> the event waiting for its turn, when it arrived out of order.
         self.pending: dict[int, dict[str, Any]] = {}
-        #: seq -> the future waiting for that seq's answer.
-        self.futures: dict[int, asyncio.Future[Any]] = {}
         #: The seq the night expects next.
         self.next_seq: int = 1
-        #: The lock that keeps one night's decisions in seq order.
-        self.lock = asyncio.Lock()
+        #: Bumped every time the night moves: a new event arrives or a seq is
+        #: answered. The gap timeout counts the time the night spends *idle*,
+        #: waiting for an event that never comes — not the time it spends
+        #: working through the events that did arrive (§6.2).
+        self.progress: int = 0
+        #: How many events the night is working on right now. Compiling a ruleset
+        #: takes seconds, and an event that arrived on time is not late while the
+        #: night is busy with the events before it, so the gap timeout only runs
+        #: while this is zero.
+        self.busy: int = 0
+        #: seq -> the task that compiles the ruleset the event carries. The
+        #: compilation starts when the event arrives, not when its turn comes, so
+        #: a ruleset update is compiled while the night is still working through
+        #: the events before it (§6.2).
+        self.compiling: dict[int, asyncio.Task] = {}
+        #: The condition that keeps one night's decisions in seq order. The lock is
+        #: only ever held for the short critical sections; a request that waits for
+        #: an earlier seq releases it first, so the earlier seq can be processed.
+        self.condition = asyncio.Condition()
+        #: Only one drain at a time: the night is answered in seq order.
+        self.drain_lock = asyncio.Lock()
 
     def account_ids(self) -> set[str]:
         return set(self.state.ledger.balances)
@@ -245,23 +277,29 @@ def error_response(status: int, code: str) -> JSONResponse:
 # --- The night driver -------------------------------------------------------------
 
 
-def _compile(ruleset: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+async def _compile(ruleset: dict[str, Any]) -> "CompiledRuleset":
     """Compile a ruleset into the rules and the default (§1.1).
 
     Raises CompilationError when the ruleset cannot be compiled, which the caller
     answers with 422 (§1.8).
+
+    This talks to the LLM, so it is awaited outside the night's lock: a slow
+    provider must not hold up the other events of the night.
     """
-    compiled = compile_ruleset(ruleset)
+    compiled = await compile_ruleset(ruleset)
     rules = compiled.get("rules", [])
     default = compiled.get("default") or {"decision": "APPROVE", "reason": "NONE"}
-    return rules, default
+    return CompiledRuleset(rules=rules, default=default)
 
 
-def _apply_ruleset(night: Night, ruleset: dict[str, Any]) -> None:
-    """Compile a ruleset and put it in force."""
-    rules, default = _compile(ruleset)
-    night.state.rules = rules
-    night.state.default = default
+def _put_ruleset_in_force(
+    night: Night,
+    ruleset: dict[str, Any],
+    compiled: "CompiledRuleset",
+) -> None:
+    """Put a compiled ruleset in force. The caller holds the night's lock."""
+    night.state.rules = compiled.rules
+    night.state.default = compiled.default
     night.state.rules_version = ruleset.get("version")
 
 
@@ -288,13 +326,13 @@ def _apply_accounts(night: Night, config: dict[str, Any]) -> None:
         night.state.gap_timeout_ms = gap_timeout
 
 
-def _apply_config(night: Night, config: dict[str, Any]) -> None:
+async def _apply_config(night: Night, config: dict[str, Any]) -> None:
     """Put a session's config in force: the accounts, the capacity and the rules."""
     _apply_accounts(night, config)
 
     ruleset = config.get("rules")
     if isinstance(ruleset, dict):
-        _apply_ruleset(night, ruleset)
+        await _apply_ruleset(night, ruleset)
 
 
 def _known_account(night: Night, event: dict[str, Any]) -> bool:
@@ -315,29 +353,37 @@ def _known_account(night: Night, event: dict[str, Any]) -> bool:
     return True
 
 
-def _process(night: Night, event: dict[str, Any]) -> dict[str, Any]:
-    """Answer one event that has reached its turn, and record what it did."""
+def _process(
+    night: Night,
+    event: dict[str, Any],
+    compiled: CompiledRuleset | None = None,
+) -> dict[str, Any]:
+    """Answer one event that has reached its turn, and record what it did.
+
+    `compiled` is the ruleset the event carries, already compiled outside the lock.
+    When the compilation failed it is None and the event is answered with 422.
+    """
     event_type = event["type"]
 
     if event_type == "SESSION_START":
-        try:
-            _apply_config(night, event.get("config") or {})
-        except CompilationError:
+        config = event.get("config") or {}
+        if compiled is None:
             # §1.8: the night exists with its config and accounts but no rules.
             # The event still takes its seq's turn.
-            _apply_accounts(night, event.get("config") or {})
+            _apply_accounts(night, config)
             night.state.record(event)
             return {"__error__": (422, "COMPILATION_FAILED")}
+        _apply_accounts(night, config)
+        _put_ruleset_in_force(night, config.get("rules") or {}, compiled)
         response = ack_response()
 
     elif event_type == "RULES_UPDATE":
-        try:
-            _apply_ruleset(night, event.get("rules") or {})
-        except CompilationError:
+        if compiled is None:
             # §1.8: the event still takes its seq's turn, and a duplicate of it gets
             # the same 422. The previous ruleset stays in force.
             night.state.record(event)
             return {"__error__": (422, "COMPILATION_FAILED")}
+        _put_ruleset_in_force(night, event.get("rules") or {}, compiled)
         response = ack_response()
 
     elif event_type == "ANALYST_VERDICT":
@@ -351,6 +397,13 @@ def _process(night: Night, event: dict[str, Any]) -> dict[str, Any]:
         response = ack_response()
 
     elif is_money_event(event):
+        if not _known_account(night, event):
+            # §8.4: the account is checked when the event takes its turn, not when
+            # it arrives. An event that arrives early does not know the night's
+            # accounts yet — they are only known once SESSION_START has been
+            # processed — so checking on arrival would reject a good event.
+            night.state.record(event)
+            return {"__error__": (400, "UNKNOWN_ACCOUNT")}
         decision = decide_money_event(
             event,
             night.state.ledger,
@@ -385,27 +438,127 @@ def _store(night: Night, event: dict[str, Any], response: dict[str, Any]) -> Non
     night.payloads[seq] = json.dumps(event, sort_keys=True)
 
 
-def _resolve(night: Night, seq: int, result: Any) -> None:
-    """Hand a seq's answer to the request that is waiting for it."""
-    future = night.futures.pop(seq, None)
-    if future is not None and not future.done():
-        future.set_result(result)
+async def _drain(night: Night) -> None:
+    """Answer every event whose turn has come, in seq order.
+
+    The ruleset of an event is compiled outside the night's lock, so a slow
+    provider does not hold up the other events of the night. The answers
+    themselves are produced under the lock, one after the other, so no two
+    requests touch the night's state at the same time. The requests that wait for
+    an earlier seq are woken up afterwards.
+
+    Only one drain runs at a time: the night is answered in seq order, and two
+    drains would race for the same event.
+    """
+    async with night.drain_lock:
+        while True:
+            async with night.condition:
+                if night.next_seq not in night.pending:
+                    night.condition.notify_all()
+                    return
+                event = night.pending.pop(night.next_seq)
+                # The night is busy with this event now. A request that is waiting
+                # for an earlier seq must not mistake this for an idle night and
+                # give up on an event that is only late by the night's own work.
+                night.progress += 1
+                night.busy += 1
+
+            # --- Outside the lock: the LLM may take a moment.
+            task = night.compiling.pop(event["seq"], None)
+            try:
+                if task is not None:
+                    compiled = await task
+                else:
+                    compiled = await _compile_event_ruleset(event)
+            finally:
+                async with night.condition:
+                    night.busy -= 1
+                    night.progress += 1
+                    night.condition.notify_all()
+
+            async with night.condition:
+                response = _process(night, event, compiled)
+                if "__error__" in response:
+                    status, code = response["__error__"]
+                    night.responses[event["seq"]] = {"__error__": (status, code)}
+                    night.payloads[event["seq"]] = json.dumps(event, sort_keys=True)
+                else:
+                    _store(night, event, response)
+                night.next_seq += 1
+                night.progress += 1
+                night.condition.notify_all()
 
 
-def _drain(night: Night) -> None:
-    """Answer every event whose turn has come, in seq order."""
-    while night.next_seq in night.pending:
-        event = night.pending.pop(night.next_seq)
-        response = _process(night, event)
-        if "__error__" in response:
-            status, code = response["__error__"]
-            night.responses[event["seq"]] = {"__error__": (status, code)}
-            night.payloads[event["seq"]] = json.dumps(event, sort_keys=True)
-            _resolve(night, event["seq"], error_response(status, code))
-        else:
-            _store(night, event, response)
-            _resolve(night, event["seq"], response)
-        night.next_seq += 1
+async def _compile_event_ruleset(event: dict[str, Any]) -> CompiledRuleset | None:
+    """Compile the ruleset an event carries, if it carries one.
+
+    Returns None when the ruleset could not be compiled, which the event is
+    answered with 422 (§1.8).
+    """
+    ruleset = _event_ruleset(event)
+    if ruleset is None:
+        return None
+
+    try:
+        return await _compile(ruleset)
+    except CompilationError:
+        return None
+
+
+def _event_ruleset(event: dict[str, Any]) -> dict[str, Any] | None:
+    """The ruleset an event carries, or None when it carries none."""
+    event_type = event.get("type")
+    if event_type == "SESSION_START":
+        ruleset = (event.get("config") or {}).get("rules")
+    elif event_type == "RULES_UPDATE":
+        ruleset = event.get("rules")
+    else:
+        return None
+
+    return ruleset if isinstance(ruleset, dict) else None
+
+
+def _start_compiling(night: Night, event: dict[str, Any]) -> None:
+    """Start compiling the event's ruleset now, so it is ready on its turn.
+
+    A ruleset update that arrives while the night is still working through the
+    events before it is compiled in the background: the wait is spent anyway,
+    and the ruleset is ready when the event's turn comes.
+    """
+    seq = event.get("seq")
+    if not isinstance(seq, int) or seq in night.compiling:
+        return
+    if _event_ruleset(event) is None:
+        return
+
+    async def run() -> CompiledRuleset | None:
+        try:
+            return await _compile_event_ruleset(event)
+        except Exception:  # noqa: BLE001 - a failure here is the local fallback's job
+            return None
+
+    night.compiling[seq] = asyncio.ensure_future(run())
+
+
+async def _skip_missing(night: Night, upto: int) -> None:
+    """Give up on the seqs between the night's next seq and `upto`, and drain.
+
+    §6.2: when the gap timeout expires, the night moves on without the event that
+    never arrived. A late copy of such an event is stale (§8.4).
+
+    Only the seqs that are really missing are given up on. An event that arrived
+    out of order is waiting in `pending`, and it is not late — the night was busy
+    with the events before it. Skipping such an event would throw away a delivery
+    that did arrive, and answer it with 409 when it was never late at all.
+    """
+    async with night.condition:
+        target = night.next_seq
+        while target < upto and target not in night.pending:
+            target += 1
+        if target > night.next_seq:
+            night.next_seq = target
+            night.progress += 1
+    await _drain(night)
 
 
 # --- Routes -----------------------------------------------------------------------
@@ -445,16 +598,28 @@ async def decide(request: Request) -> Any:
         if night is None:
             night = Night(session_id)
             _nights[session_id] = night
+        # The session's timing and accounts are known as soon as it starts, not
+        # when its event takes its turn. The events that arrive before the
+        # session's first event is answered have to wait the right amount of
+        # time, so the config is applied here (§6.2).
+        _apply_accounts(night, event.get("config") or {})
     else:
         night = _nights.get(session_id)
         if night is None:
             return error_response(400, "UNKNOWN_SESSION")
 
-    async with night.lock:
+    # §6.2: how long an event waits for the events that are still missing.
+    timeout = night.state.gap_timeout_ms / 1000.0
+    payload_key = json.dumps(event, sort_keys=True)
+
+    # The wait for an earlier seq must never hold the lock: the request that
+    # delivers the missing seq has to be able to take it. So the night is entered
+    # and left around every short critical section, and the wait happens in
+    # between.
+    async with night.condition:
         # §6: a duplicate delivery repeats the answer given the first time, even if
         # the rules have changed since. The same seq with a different payload is a
         # mismatch.
-        payload_key = json.dumps(event, sort_keys=True)
         if seq in night.responses:
             if night.payloads.get(seq) == payload_key:
                 stored = night.responses[seq]
@@ -468,39 +633,97 @@ async def decide(request: Request) -> Any:
             # The night already moved past this seq without it (§8.4).
             return error_response(409, "STALE_SEQ")
 
-        if event_type != "SESSION_START" and is_money_event(event):
-            if not _known_account(night, event):
-                return error_response(400, "UNKNOWN_ACCOUNT")
-
-        # The event waits for its turn when it arrives early. The request that
-        # delivered it waits for the answer, but the lock is released, so the events
-        # that are still missing can arrive and unblock it.
-        future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        # The event waits for its turn when it arrives early.
+        import time as _t, sys as _s
+        print(f'TRACE arrive seq={seq} next_seq={night.next_seq} pending={sorted(night.pending)} timeout={timeout}', file=_s.stderr, flush=True)
         night.pending[seq] = event
-        night.futures[seq] = future
-        _drain(night)
+        night.progress += 1
+        # A ruleset the event carries is compiled while it waits, so the night is
+        # not idle at its turn.
+        _start_compiling(night, event)
 
-        if future.done():
-            return future.result()
+    # The lock is released: the night is drained outside it, because draining may
+    # compile a ruleset, and that talks to the LLM.
+    await _drain(night)
 
-    # The night has not reached this event's seq yet. Wait for the missing events,
-    # up to the gap timeout (§6.2).
-    timeout = night.state.gap_timeout_ms / 1000.0
-    try:
-        return await asyncio.wait_for(future, timeout=timeout)
-    except asyncio.TimeoutError:
-        pass
-
-    async with night.lock:
+    async with night.condition:
         if seq in night.responses:
             stored = night.responses[seq]
             if "__error__" in stored:
                 status, error_code = stored["__error__"]
                 return error_response(status, error_code)
             return stored
-        # The gap timed out and this event's turn never came. The night gives up on
-        # the seq: a late copy of it is stale (§8.4).
-        night.futures.pop(seq, None)
+
+    # The night has not reached this event's seq yet. Wait for the missing events,
+    # up to the gap timeout (§6.2), without holding the lock: the request that
+    # delivers the missing seq has to be able to take it.
+    #
+    # `condition.wait()` releases the lock while it waits, so the missing seq can be
+    # processed while this request sleeps.
+    #
+    # The timeout counts the time the night spends idle. While the night is working
+    # through the events that did arrive — compiling a ruleset, say, which takes
+    # seconds — the clock is reset, because the missing event is not late, the
+    # night is busy. Only an event that never arrives makes the night idle, and
+    # that is what the gap timeout is for.
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    seen_progress = night.progress
+    print(f'TRACE wait seq={seq} next_seq={night.next_seq} timeout={timeout} progress={seen_progress} pending={sorted(night.pending)}', file=__import__('sys').stderr, flush=True)
+
+    async with night.condition:
+        while True:
+            if seq in night.responses:
+                stored = night.responses[seq]
+                if "__error__" in stored:
+                    status, error_code = stored["__error__"]
+                    return error_response(status, error_code)
+                return stored
+
+            if night.progress != seen_progress:
+                # The night moved: another event arrived, another seq was answered,
+                # or the night started working on one. It is busy, not idle, so the
+                # timeout starts again.
+                seen_progress = night.progress
+                deadline = loop.time() + timeout
+            elif night.busy:
+                # The night is compiling a ruleset. An event that arrived on time
+                # is not late because the night is busy with the events before it,
+                # so the timeout waits for the night to go idle again.
+                deadline = loop.time() + timeout
+
+            remaining = deadline - loop.time()
+            print(f'TRACE loop seq={seq} remaining={remaining:.3f} busy={night.busy} prog={night.progress}/{seen_progress}', file=__import__('sys').stderr, flush=True)
+            if remaining <= 0:
+                break
+
+            # Wait in short slices rather than one long wait, so that the
+            # progress above is looked at often. `condition.wait()` gives the lock
+            # up while it waits, so the missing seq can still be processed.
+            try:
+                await asyncio.wait_for(
+                    night.condition.wait(), timeout=min(remaining, 0.05)
+                )
+            except asyncio.TimeoutError:
+                # Either the slice ended or the gap timeout expired. The loop
+                # checks both the answer and the deadline again.
+                continue
+
+    # The event still has no answer: the night gives up on the seqs that are
+    # missing and lets this event take its turn (§6.2). A late copy of a missing
+    # seq is stale (§8.4).
+    await _skip_missing(night, seq)
+
+    async with night.condition:
+        if seq in night.responses:
+            stored = night.responses[seq]
+            if "__error__" in stored:
+                status, error_code = stored["__error__"]
+                return error_response(status, error_code)
+            return stored
+
+        # The event was dropped in the meantime; the night moved past it.
         night.pending.pop(seq, None)
         night.next_seq = max(night.next_seq, seq + 1)
+        night.condition.notify_all()
         return error_response(409, "STALE_SEQ")

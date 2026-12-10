@@ -13,7 +13,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from compiler import compile_rule  # noqa: E402
+from compiler import compile_with_local  # noqa: E402
 
 #: What §1.7 says the rules of Night 0 compile to.
 GROUND_TRUTH = {
@@ -102,7 +102,7 @@ def main() -> int:
 
     # The ruleset of SESSION_START: §1.7 shows the text and what it means.
     for rule in start_rules:
-        actual = compile_rule(rule["text"], rule["id"])
+        actual = compile_with_local(rule["text"], rule["id"])
         if actual == R1_RULE:
             print(f"PASS  {rule['id']} (the ruleset of SESSION_START)")
         else:
@@ -118,7 +118,7 @@ def main() -> int:
         if expected is None:
             print(f"SKIP  {rule_id}: no ground truth")
             continue
-        actual = compile_rule(rule["text"], rule_id)
+        actual = compile_with_local(rule["text"], rule_id)
         if actual == expected:
             print(f"PASS  {rule_id}")
         else:

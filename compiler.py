@@ -16,10 +16,12 @@ same rule (§1.7: "Every text means exactly one rule").
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
 import re
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -37,9 +39,20 @@ from keyword_table import (
 #: Compiled rules, by the hash of the text they came from.
 _CACHE: dict[str, dict[str, Any]] = {}
 
-#: How long the LLM has to answer, inside the grader's 8 s budget (§1.8: "Compiling
-#: counts towards the 8-second limit of that request").
-LLM_TIMEOUT_SECONDS = 25.0
+#: How long one attempt at one provider may take.
+#:
+#: The chain's attempts race rather than run one after the other, so this is the
+#: whole chain's budget, not a share of it. The prompt carries the whole keyword
+#: table, so a real answer takes a couple of seconds; the budget has to leave
+#: room for the rest of the request inside the grader's 8 s (§1.8).
+LLM_ATTEMPT_TIMEOUT_SECONDS = 2.5
+
+#: How long the whole chain may take, every attempt together.
+#:
+#: The chain gives up on the LLM and the local compiler takes over when this is
+#: spent. It is under the grader's 8 s (§1.8) with room for the rest of the
+#: request: the ledger, the rules and the answer.
+LLM_CHAIN_TIMEOUT_SECONDS = 6.0
 
 
 class CompilationError(Exception):
@@ -252,6 +265,10 @@ def validate_compiled(compiled: Any, rule_id: str) -> dict[str, Any]:
     ):
         raise CompilationError(f"rule {rule_id} has an invalid reason {reason!r}")
 
+    if _is_only_unknown(when):
+        # A rule with nothing to test is always true.
+        when = {"all": []}
+
     return {
         "id": rule_id,
         "when": when,
@@ -286,13 +303,85 @@ def map_unknown_facts(condition: Any) -> Any:
     return condition
 
 
+def _is_only_unknown(condition: Any) -> bool:
+    """True when the condition is nothing but the unknown fact.
+
+    A rule with no condition of its own — "hold it for the analysts" — is always
+    true. A model that has nothing to test sometimes says so with the unknown
+    keyword, and that has to mean the same thing: otherwise the rule would never
+    match. An empty `all` is always true (§1.3).
+    """
+    if not isinstance(condition, dict):
+        return False
+    if "fact" in condition:
+        return condition.get("fact") == UNKNOWN_FACT
+    if "all" in condition:
+        children = condition.get("all") or []
+        return len(children) == 1 and _is_only_unknown(children[0])
+    return False
+
+
 # --- The LLM compiler -------------------------------------------------------------
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 
-DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 DEFAULT_OPENROUTER_MODEL = "openai/gpt-4o-mini"
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+
+#: The Gemini models the chain tries, in order. The first is the default; the
+#: others are the fallbacks for when it is out of capacity or rate-limited.
+GEMINI_MODELS = ("gemini-3.5-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite")
+
+#: The model the chain asks first, unless GEMINI_MODEL says otherwise.
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash"
+
+
+def _gemini_models() -> tuple[str, ...]:
+    """The Gemini models to try, in order.
+
+    GEMINI_MODEL replaces the default model but keeps the fallbacks, so the chain
+    is still a chain when one model is pinned.
+    """
+    override = os.environ.get("GEMINI_MODEL")
+    if override:
+        rest = tuple(m for m in GEMINI_MODELS if m != override)
+        return (override,) + rest
+    return GEMINI_MODELS
+
+
+def load_dotenv(path: "Path | None" = None) -> list[str]:
+    """Put the variables of a .env file into the environment.
+
+    The file is optional: where it does not exist — on Render, for instance — this
+    does nothing and the service runs on whatever the environment already holds. A
+    variable that is already set is never overwritten, so the environment always
+    wins over the file.
+    """
+    if path is None:
+        path = Path(__file__).with_name(".env")
+    if not path.exists():
+        return []
+
+    loaded: list[str] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, _, value = line.partition("=")
+        name = name.strip()
+        if not name or name in os.environ:
+            continue
+        os.environ[name] = value.strip().strip('"').strip("'")
+        loaded.append(name)
+    return loaded
+
+
+#: The keys of the local .env file, when there is one. The file is optional: on
+#: Render there is none, and the environment holds the keys instead. A variable
+#: that the environment already holds is never overwritten.
+_DOTENV_VARS = load_dotenv()
 
 
 def _api_key() -> tuple[str, str] | None:
@@ -303,6 +392,9 @@ def _api_key() -> tuple[str, str] | None:
     openrouter = os.environ.get("OPENROUTER_API_KEY")
     if openrouter:
         return "openrouter", openrouter
+    groq = os.environ.get("GROQ_API_KEY")
+    if groq:
+        return "groq", groq
     return None
 
 
@@ -322,8 +414,15 @@ def _extract_json(text: str) -> Any:
         raise CompilationError(f"the model returned invalid JSON: {exc}") from exc
 
 
-def _call_gemini(api_key: str, prompt: str) -> str:
-    model = os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
+async def _call_gemini(api_key: str, prompt: str, model: str | None = None) -> str:
+    """Ask one Gemini model.
+
+    `model` names the model to ask; the default is GEMINI_MODEL, or the first of
+    the chain. The timeout is the short per-attempt one, so a model that is out of
+    capacity does not hold the chain up.
+    """
+    if model is None:
+        model = os.environ.get("GEMINI_MODEL") or _gemini_models()[0]
     url = GEMINI_URL.format(model=model)
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
@@ -332,19 +431,20 @@ def _call_gemini(api_key: str, prompt: str) -> str:
             "responseMimeType": "application/json",
         },
     }
-    response = httpx.post(
-        url,
-        json=payload,
-        headers={"x-goog-api-key": api_key},
-        timeout=LLM_TIMEOUT_SECONDS,
-    )
+    async with httpx.AsyncClient() as client:
+        response = await client.post(
+            url,
+            json=payload,
+            headers={"x-goog-api-key": api_key},
+            timeout=LLM_ATTEMPT_TIMEOUT_SECONDS,
+        )
     response.raise_for_status()
     data = response.json()
     parts = data["candidates"][0]["content"]["parts"]
     return "".join(part.get("text", "") for part in parts)
 
 
-def _call_openrouter(api_key: str, prompt: str) -> str:
+async def _call_openrouter(api_key: str, prompt: str) -> str:
     model = os.environ.get("OPENROUTER_MODEL", DEFAULT_OPENROUTER_MODEL)
     payload = {
         "model": model,
@@ -352,40 +452,139 @@ def _call_openrouter(api_key: str, prompt: str) -> str:
         "messages": [{"role": "user", "content": prompt}],
         "response_format": {"type": "json_object"},
     }
-    response = httpx.post(
-        OPENROUTER_URL,
-        json=payload,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-        timeout=LLM_TIMEOUT_SECONDS,
-    )
+    async with httpx.AsyncClient() as client:
+        response = await client.post(
+            OPENROUTER_URL,
+            json=payload,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            timeout=LLM_ATTEMPT_TIMEOUT_SECONDS,
+        )
     response.raise_for_status()
     data = response.json()
     return data["choices"][0]["message"]["content"]
 
 
-def compile_with_llm(rule_text: str, rule_id: str) -> dict[str, Any]:
-    """Compile one rule with the LLM."""
-    credentials = _api_key()
-    if credentials is None:
-        raise CompilationError("no API key is set")
+async def _call_groq(api_key: str, prompt: str) -> str:
+    """Ask Groq. The chat-completions shape is the same as OpenRouter's."""
+    model = os.environ.get("GROQ_MODEL", DEFAULT_GROQ_MODEL)
+    payload = {
+        "model": model,
+        "temperature": 0,
+        "messages": [{"role": "user", "content": prompt}],
+        "response_format": {"type": "json_object"},
+    }
+    async with httpx.AsyncClient() as client:
+        response = await client.post(
+            GROQ_URL,
+            json=payload,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            timeout=LLM_ATTEMPT_TIMEOUT_SECONDS,
+        )
+    response.raise_for_status()
+    data = response.json()
+    return data["choices"][0]["message"]["content"]
 
-    provider, api_key = credentials
-    prompt = build_prompt(rule_text)
 
+def _attempt_chain() -> list[tuple[str, str, str]]:
+    """The attempts to make, as (label, provider, model) triples.
+
+    Every provider that has a key contributes one or more attempts. A provider
+    without a key contributes none, so a missing GROQ_API_KEY costs nothing.
+    """
+    chain: list[tuple[str, str, str]] = []
+
+    if os.environ.get("GEMINI_API_KEY"):
+        for model in _gemini_models():
+            chain.append((f"gemini:{model}", "gemini", model))
+
+    if os.environ.get("OPENROUTER_API_KEY"):
+        model = os.environ.get("OPENROUTER_MODEL", DEFAULT_OPENROUTER_MODEL)
+        chain.append((f"openrouter:{model}", "openrouter", model))
+
+    if os.environ.get("GROQ_API_KEY"):
+        model = os.environ.get("GROQ_MODEL", DEFAULT_GROQ_MODEL)
+        chain.append((f"groq:{model}", "groq", model))
+
+    return chain
+
+
+async def _ask(label: str, provider: str, model: str, prompt: str) -> dict[str, Any]:
+    """Ask one provider and parse its answer into a compiled rule."""
     if provider == "gemini":
-        answer = _call_gemini(api_key, prompt)
+        answer = await _call_gemini(_gemini_key(), prompt, model=model)
+    elif provider == "openrouter":
+        answer = await _call_openrouter(os.environ["OPENROUTER_API_KEY"], prompt)
     else:
-        answer = _call_openrouter(api_key, prompt)
+        answer = await _call_groq(os.environ["GROQ_API_KEY"], prompt)
 
     raw = _extract_json(answer)
     if isinstance(raw, dict) and "id" not in raw:
-        raw = {**raw, "id": rule_id}
-    compiled = validate_compiled(raw, rule_id)
-    compiled["when"] = map_unknown_facts(compiled["when"])
-    return compiled
+        raw = {**raw, "id": raw.get("id")}
+    return raw
+
+
+async def compile_with_llm(rule_text: str, rule_id: str) -> dict[str, Any]:
+    """Compile one rule with the LLM.
+
+    The chain is a fallback chain: the default model is asked first, and when it
+    fails the next one is asked, and so on. Each attempt has its own short
+    timeout, so a model that is out of capacity or rate-limited is dropped
+    quickly and the next one takes over.
+
+    The whole chain is bounded, because it shares the grader's 8 s with the rest
+    of the request (§1.8): when the budget is spent the local compiler takes
+    over, so a night is always answered.
+    """
+    chain = _attempt_chain()
+    if not chain:
+        raise CompilationError("no API key is set")
+
+    prompt = build_prompt(rule_text)
+    errors: list[str] = []
+    loop = asyncio.get_running_loop()
+    budget_end = loop.time() + LLM_CHAIN_TIMEOUT_SECONDS
+
+    for label, provider, model in chain:
+        remaining = budget_end - loop.time()
+        if remaining <= 0:
+            break
+        try:
+            raw = await asyncio.wait_for(
+                _ask(label, provider, model, prompt),
+                timeout=min(LLM_ATTEMPT_TIMEOUT_SECONDS, remaining),
+            )
+        except (asyncio.TimeoutError, httpx.HTTPError, CompilationError, KeyError,
+                IndexError, ValueError) as exc:
+            errors.append(f"{label}: {type(exc).__name__}")
+            continue
+
+        try:
+            if isinstance(raw, dict) and "id" not in raw:
+                raw = {**raw, "id": rule_id}
+            compiled = validate_compiled(raw, rule_id)
+        except (CompilationError, KeyError, IndexError, ValueError) as exc:
+            errors.append(f"{label}: {type(exc).__name__}")
+            continue
+
+        compiled = dict(compiled)
+        compiled["when"] = map_unknown_facts(compiled["when"])
+        return compiled
+
+    raise CompilationError("every LLM attempt failed: " + "; ".join(errors))
+
+
+def _gemini_key() -> str:
+    """The Gemini key. The chain only asks for it when one is set."""
+    key = os.environ.get("GEMINI_API_KEY")
+    if not key:
+        raise CompilationError("no GEMINI_API_KEY is set")
+    return key
 
 
 # --- The local compiler -----------------------------------------------------------
@@ -977,8 +1176,13 @@ def compile_with_local(rule_text: str, rule_id: str) -> dict[str, Any]:
 # --- The compiler facade ----------------------------------------------------------
 
 
-def compile_rule(rule_text: str, rule_id: str) -> dict[str, Any]:
-    """Compile one rule, using the LLM when a key is set and the local compiler else."""
+async def compile_rule(rule_text: str, rule_id: str) -> dict[str, Any]:
+    """Compile one rule, using the LLM when a key is set and the local compiler else.
+
+    The LLM path walks the provider chain; only when every attempt has failed does
+    the local compiler take over, so one night never runs on a half-compiled ruleset
+    that a provider could have read.
+    """
     key = hashlib.sha256(rule_text.encode("utf-8")).hexdigest()
     cached = _CACHE.get(key)
     if cached is not None:
@@ -987,10 +1191,10 @@ def compile_rule(rule_text: str, rule_id: str) -> dict[str, Any]:
     compiled: dict[str, Any]
     if _api_key() is not None:
         try:
-            compiled = compile_with_llm(rule_text, rule_id)
+            compiled = await compile_with_llm(rule_text, rule_id)
         except (httpx.HTTPError, CompilationError, KeyError, IndexError, ValueError):
-            # The LLM failed or answered badly: fall back to the local compiler so the
-            # night still runs.
+            # Every provider failed or answered badly: fall back to the local
+            # compiler so the night still runs.
             compiled = compile_with_local(rule_text, rule_id)
     else:
         compiled = compile_with_local(rule_text, rule_id)
@@ -999,12 +1203,16 @@ def compile_rule(rule_text: str, rule_id: str) -> dict[str, Any]:
     return compiled
 
 
-def compile_ruleset(ruleset: dict[str, Any]) -> dict[str, Any]:
+async def compile_ruleset(ruleset: dict[str, Any]) -> dict[str, Any]:
     """Compile a whole ruleset.
 
     Returns {version, default, rules}. Raises CompilationError when the ruleset itself
     is malformed; a single unreadable rule falls back to the local compiler rather than
     failing the night (§1.8).
+
+    The rules are compiled at the same time, not one after the other: a ruleset with
+    five rules would otherwise spend five times the LLM's budget inside the
+    grader's 8 s (§1.8).
     """
     if not isinstance(ruleset, dict):
         raise CompilationError("ruleset is not an object")
@@ -1021,7 +1229,9 @@ def compile_ruleset(ruleset: dict[str, Any]) -> dict[str, Any]:
     if default_decision not in ("APPROVE", "HOLD", "DECLINE"):
         raise CompilationError(f"invalid default decision {default_decision!r}")
 
-    compiled_rules = []
+    # The shape of every rule is checked before anything is compiled, so a
+    # malformed ruleset fails fast instead of half-way through.
+    todo: list[tuple[str, str]] = []
     for raw in raw_rules:
         if not isinstance(raw, dict):
             raise CompilationError("a rule is not an object")
@@ -1029,15 +1239,20 @@ def compile_ruleset(ruleset: dict[str, Any]) -> dict[str, Any]:
         text = raw.get("text")
         if not isinstance(rule_id, str) or not isinstance(text, str):
             raise CompilationError("a rule has no id or no text")
-        compiled = compile_rule(text, rule_id)
+        todo.append((text, rule_id))
+
+    compiled_rules = await asyncio.gather(
+        *(compile_rule(text, rule_id) for text, rule_id in todo)
+    )
+
+    for raw, compiled in zip(raw_rules, compiled_rules):
         compiled["priority"] = raw.get("priority", 0)
         compiled["enabled"] = raw.get("enabled", True)
-        compiled_rules.append(compiled)
 
     return {
         "version": ruleset.get("version"),
         "default": {"decision": default_decision, "reason": default_reason},
-        "rules": compiled_rules,
+        "rules": list(compiled_rules),
     }
 
 

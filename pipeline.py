@@ -22,7 +22,7 @@ from facts import (
     builtin_facts,
     compute_features,
     event_path,
-    facts_read_by,
+    facts_read_in_order,
     keywords_read_by,
     parse_ts,
 )
@@ -104,11 +104,13 @@ def _facts_for_response(
 ) -> dict[str, Any]:
     """The facts an enabled rule reads, with null for a missing value (§8.2).
 
-    Only built-in facts and features are echoed; event fields never are.
+    Only built-in facts and features are echoed; event fields never are. The facts
+    come in the order the rules mention them, so the explanation and the response
+    read the same way.
     """
-    read = facts_read_by(rules)
+    read = facts_read_in_order(rules)
     echo: dict[str, Any] = {}
-    for keyword in sorted(read):
+    for keyword in read:
         value = values.get(keyword, MISSING)
         echo[keyword] = None if value is MISSING else value
     return echo
@@ -170,6 +172,20 @@ class Decision:
     freeze: bool = False
 
 
+def _render_value(value: Any) -> str:
+    """Render a fact's value as JSON, so a boolean reads `true`, not `True`.
+
+    §8.2: the explanation is a human-readable line, not a scored field, but it
+    speaks the same language as the rest of the response, so the values are written
+    the way JSON writes them.
+    """
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return "null"
+    return str(value)
+
+
 def _explanation(
     decision: str,
     reason_codes: list[str],
@@ -178,19 +194,19 @@ def _explanation(
     note: str = "",
 ) -> str:
     """A human-readable explanation of the decision (§8.2). It is not scored."""
-    parts: list[str] = []
-    if matched_rules:
-        parts.append(f"{decision} by {', '.join(matched_rules)}")
-    else:
-        parts.append(decision)
+    head = f"{decision} by {', '.join(matched_rules)}" if matched_rules else decision
     if reason_codes and reason_codes != ["NONE"]:
-        parts.append(f"({', '.join(reason_codes)})")
+        head = f"{head} ({', '.join(reason_codes)})"
+
     if facts:
-        rendered = ", ".join(f"{key}={value!r}" for key, value in sorted(facts.items()))
-        parts.append(f"facts: {rendered}.")
+        rendered = ", ".join(
+            f"{key}={_render_value(value)}" for key, value in facts.items()
+        )
+        head = f"{head}; facts: {rendered}."
+
     if note:
-        parts.append(note)
-    return " ".join(parts)
+        head = f"{head} {note}"
+    return head
 
 
 def decide_money_event(

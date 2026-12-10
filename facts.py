@@ -354,20 +354,23 @@ def compute_features(
     return {keyword: compute_feature(keyword, event, history) for keyword in keywords}
 
 
-def facts_read_by(rules: Iterable[dict[str, Any]]) -> set[str]:
+def facts_read_in_order(rules: Iterable[dict[str, Any]]) -> list[str]:
     """The built-in facts and features read by the given compiled rules.
 
     §8.2: the response carries "the value of every feature and every built-in fact
     that an enabled rule of the live ruleset reads". event.* fields are not facts and
     are never echoed.
+
+    The facts come in the order the rules mention them, so the explanation and the
+    response read the same way.
     """
-    read: set[str] = set()
+    read: list[str] = []
     for rule in rules:
         for fact in _walk_facts(rule.get("when")):
-            if fact.startswith("f."):
-                read.add(fact)
-            elif fact in BUILTIN_FACTS:
-                read.add(fact)
+            if not (fact.startswith("f.") or fact in BUILTIN_FACTS):
+                continue
+            if fact not in read:
+                read.append(fact)
     return read
 
 
